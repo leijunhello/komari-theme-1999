@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Komari 1999</title>
+  <meta name="description" content="Komari 的 1999 主题，包含实时节点卡片、表格和历史图表。">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="assets/css/base.css">
+  <link rel="stylesheet" href="assets/css/nodes.css">
+</head>
+<body>
+  <div class="desktop">
+    <div class="app-window" id="app">
+      <div class="titlebar">
+        <a class="admin-entry" id="admin-entry" href="/admin">登录后台</a>
+        <span class="titlebar-title">Komari 1999</span>
+        <span class="titlebar-sep">—</span>
+        <span class="titlebar-site" id="site-name">节点监控</span>
+        <span class="titlebar-spacer"></span>
+        <span class="titlebar-stat" id="titlebar-stat">正在连接…</span>
+      </div>
+
+      <p class="preview-flag" id="preview-flag" hidden>本地演示 · 模拟节点数据</p>
+
+      <div class="menubar" id="menubar" role="menubar" aria-label="主菜单"></div>
+
+      <div class="toolbar">
+        <div class="seg" role="group" aria-label="视图切换">
+          <button class="seg-btn is-on" data-view="grid" title="卡片视图（1）"><span class="glyph" aria-hidden="true">▦</span>卡片</button>
+          <button class="seg-btn" data-view="table" title="表格视图（2）"><span class="glyph" aria-hidden="true">≡</span>表格</button>
+        </div>
+        <div class="toolbar-sep" aria-hidden="true"></div>
+        <label class="search">
+          <span class="search-icon" aria-hidden="true">⌕</span>
+          <input id="search" type="search" placeholder="搜索节点…" autocomplete="off" spellcheck="false" aria-label="搜索节点">
+        </label>
+        <div class="toolbar-spacer"></div>
+        <button class="tool-btn" id="crt-toggle" title="切换 CRT 扫描线" aria-pressed="false">扫描线</button>
+        <span class="sync" id="sync"><i class="lamp" id="sync-lamp"></i><span id="sync-text">等待同步</span></span>
+      </div>
+
+      <div class="ticker is-ok" id="ticker">
+        <span class="ticker-label"><b id="ticker-lamp">●</b> 告警</span>
+        <span class="ticker-track"><span id="ticker-text">正在读取节点状态…</span></span>
+      </div>
+
+      <div class="overview" id="overview" aria-label="概览"></div>
+
+      <div class="groups" id="groups" role="tablist" aria-label="分组"></div>
+
+      <main class="content" id="content">
+        <div class="empty"><b>正在读取节点…</b></div>
+      </main>
+
+      <div class="statusbar">
+        <div><span id="st-update">最近更新 —</span></div>
+        <div><span id="st-count">— 台节点</span></div>
+        <div><span id="st-cost">—</span></div>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="layer" id="layer" hidden></div>
+
+  <script type="module" src="assets/js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,766 @@
+/** 入口：状态、轮询、视图切换、菜单、跑马灯、快捷键。 */
+import { api, preview } from "./lib/api.js";
+import { h, clear, store, debounce } from "./lib/dom.js";
+import * as F from "./lib/format.js";
+import * as M from "./lib/money.js";
+import { derived, sortValue } from "./lib/node.js";
+import { readFx, fetchFx, saveFx, isFresh, mergeRates, fxLabel } from "./lib/fx.js";
+import { createCard, updateCard } from "./view/grid.js";
+import { createTable, updateRow } from "./view/table.js";
+import { openDialog } from "./view/dialog.js";
+
+const DEFAULTS = {
+  accentColor: "navy",
+  defaultViewMode: "grid",
+  showNodePing: true,
+  cardPingLines: "",
+  cardPingLayout: "columns",
+  showCostMonthCard: false,
+  showCostCard: false,
+  costCurrency: "CNY",
+  costRates: "",
+  ratesAuto: false,
+  ratesUrl: "",
+  dataUpdateInterval: 3,
+  showTicker: true,
+  crtEffect: false,
+};
+
+const S = {
+  nodes: [],
+  me: null,
+  config: { ...DEFAULTS },
+  view: store.get("1999:view") || "grid",
+  group: null,
+  query: "",
+  sort: { key: "sort", dir: 1 },
+  crt: store.get("1999:crt") === "1",
+  selected: null,
+  lastUpdate: 0,
+  error: null,
+  cards: new Map(),
+  rows: new Map(),
+  pings: new Map(),
+  pingAt: new Map(),
+  pingQueue: [],
+  pingBusy: 0,
+  sig: "",
+  groupsSig: "",
+  dialog: null,
+  /** 每日汇率：缓存里那一份 + 是否正在取 + 上次失败原因（失败静默回落内置值）。 */
+  fx: readFx(),
+  fxLoading: false,
+  fxError: null,
+};
+
+const el = {
+  site: document.getElementById("site-name"),
+  stat: document.getElementById("titlebar-stat"),
+  menubar: document.getElementById("menubar"),
+  search: document.getElementById("search"),
+  crt: document.getElementById("crt-toggle"),
+  syncText: document.getElementById("sync-text"),
+  syncLamp: document.getElementById("sync-lamp"),
+  ticker: document.getElementById("ticker"),
+  tickerText: document.getElementById("ticker-text"),
+  tickerLamp: document.getElementById("ticker-lamp"),
+  overview: document.getElementById("overview"),
+  groups: document.getElementById("groups"),
+  content: document.getElementById("content"),
+  stUpdate: document.getElementById("st-update"),
+  stCount: document.getElementById("st-count"),
+  stCost: document.getElementById("st-cost"),
+  layer: document.getElementById("layer"),
+};
+
+const OVERVIEW = [
+  ["nodes", "节点总数"],
+  ["online", "在线节点"],
+  ["cpu", "平均 CPU"],
+  ["ram", "平均内存"],
+  ["down", "↓ 下载"],
+  ["up", "↑ 上传"],
+];
+
+const overviewRefs = new Map();
+
+/* ───────────────────────────────────────────────────────────── boot */
+
+async function boot() {
+  document.documentElement.lang = "zh-CN";
+  void updateAdminEntry();
+  document.documentElement.dataset.accent = "navy";
+  document.body.classList.toggle("crt", S.crt);
+  buildOverview();
+  bindChrome();
+  bindKeyboard();
+  renderMenus();
+
+  const [me, config] = await Promise.all([api.me(), api.config()]);
+  S.me = me;
+  S.config = { ...DEFAULTS, ...(config || {}) };
+  if (me?.site_name) el.site.textContent = me.site_name;
+  if (me?.site_name) document.title = `${me.site_name} — Komari 1999${preview ? " 预览" : ""}`;
+  if (preview) document.getElementById("preview-flag").hidden = false;
+  document.documentElement.dataset.accent = S.config.accentColor || "navy";
+  if (!store.get("1999:view")) S.view = S.config.defaultViewMode === "table" ? "table" : "grid";
+  if (store.get("1999:crt") == null) S.crt = S.config.crtEffect === true;
+  document.body.classList.toggle("crt", S.crt);
+  el.crt.setAttribute("aria-pressed", String(S.crt));
+  el.ticker.hidden = S.config.showTicker === false;
+  tick();
+}
+
+async function updateAdminEntry() {
+  const entry = document.getElementById("admin-entry");
+  if (preview) return;
+  try {
+    const signedIn = await api.hasSession();
+    entry.textContent = signedIn ? "管理后台" : "登录后台";
+    entry.href = signedIn ? "/admin/dashboard" : "/admin/login";
+  } catch {
+    // /admin 让 Komari 自己处理已有会话或转到登录表单。
+  }
+}
+
+/* ───────────────────────────────────────────────────────────── data */
+
+let timer = 0;
+let controller = null;
+
+async function tick() {
+  if (document.hidden) return schedule();
+  controller?.abort();
+  controller = new AbortController();
+  try {
+    const nodes = await api.nodes(controller.signal);
+    S.nodes = nodes;
+    S.lastUpdate = Date.now();
+    S.error = null;
+  } catch (error) {
+    if (error.name !== "AbortError") S.error = error.message || "连接中断";
+  }
+  update();
+  schedule();
+}
+
+function schedule() {
+  clearTimeout(timer);
+  const interval = Math.min(60, Math.max(1, Number(S.config.dataUpdateInterval) || 3));
+  timer = setTimeout(tick, interval * 1000);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) tick();
+});
+
+function update() {
+  renderChrome();
+  renderGroups();
+  renderContent();
+  void maybeRefreshFx();
+}
+
+/* ───────────────────────────────────────────────────────────── 每日汇率 ──
+ * 只有「站点里存在非结算货币的节点」时才联网；取到的值存 24 小时，过期先用旧的、
+ * 后台再换。失败静默回落内置快照——成本卡片宁可差一点，也不能因此空一块。 */
+
+function effectiveRates() {
+  return mergeRates(S.fx?.rates, M.parseRateOverrides(S.config.costRates));
+}
+
+function manualRateCount() {
+  return Object.keys(M.parseRateOverrides(S.config.costRates)).length;
+}
+
+function fxDescription() {
+  return fxLabel(S.fx, { manual: manualRateCount(), builtinAsOf: M.RATES_AS_OF });
+}
+
+function needsFx(list) {
+  const cur = (S.config.costCurrency || "CNY").toUpperCase();
+  return list.some((n) => (n.currency || "CNY").toUpperCase() !== cur && Number(n.price) > 0);
+}
+
+async function maybeRefreshFx() {
+  if (S.config.ratesAuto === false) return;
+  if (S.fxLoading || isFresh(S.fx)) return;
+  if (!needsFx(S.nodes)) return;
+  S.fxLoading = true;
+  try {
+    const entry = await fetchFx({ url: S.config.ratesUrl || undefined });
+    S.fx = entry;
+    saveFx(entry);
+    S.fxError = null;
+    renderChrome();
+  } catch (error) {
+    // 接口被墙 / CSP 挡 / 超时：留着上一次的值（可能是内置快照），界面不弹错。
+    S.fxError = error?.message || "汇率接口不可用";
+  } finally {
+    S.fxLoading = false;
+  }
+}
+
+/* ───────────────────────────────────────────────────────────── chrome */
+
+function buildOverview() {
+  clear(el.overview);
+  for (const [key, label] of OVERVIEW) {
+    const value = h("span", { class: "cell-value" }, "—");
+    const sub = h("span", { class: "cell-sub" }, "");
+    el.overview.append(h("div", { class: "cell" },
+      h("span", { class: "cell-label" }, label), value, sub));
+    overviewRefs.set(key, { value, sub });
+  }
+}
+
+function renderChrome() {
+  // 概览、状态栏、成本都跟着选中的分组走（切了分组就只算这组），跑马灯仍是全站告警。
+  const scoped = S.group === null ? S.nodes : S.nodes.filter((n) => (n.group || "") === S.group);
+  const list = scoped;
+  const up = list.filter((n) => n.online).length;
+  const total = list.length;
+  el.stat.textContent = S.error && !S.nodes.length ? "连接中断" : `${up}/${total} 在线`;
+
+  const syncLamp = S.error ? "bad" : S.lastUpdate ? "ok" : "warn";
+  el.syncLamp.className = `lamp tone-${syncLamp}`;
+  el.syncText.textContent = S.error
+    ? "同步中断"
+    : S.lastUpdate
+      ? `同步 ${F.clock(S.lastUpdate)}`
+      : "正在同步…";
+
+  const online = list.filter((n) => n.online && n.metrics);
+  const avg = (pick) => {
+    const vals = online.map(pick).filter((v) => Number.isFinite(v));
+    return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+  };
+  const cpu = avg((n) => n.metrics.cpu);
+  const ram = avg((n) => (n.metrics.mem_used / n.metrics.mem_total) * 100);
+  const down = list.reduce((sum, n) => sum + (n.online && n.metrics ? n.metrics.net_rx : 0), 0);
+  const upRate = list.reduce((sum, n) => sum + (n.online && n.metrics ? n.metrics.net_tx : 0), 0);
+
+  const groups = new Set(scoped.map((n) => n.group).filter(Boolean)).size;
+  setCell("nodes", String(total), S.group === null ? groups ? `${groups} 个分组` : "" : `总计 ${S.nodes.length} 台`);
+  setCell("online", String(up), total ? `在线率 ${Math.round((up / total) * 100)}%` : "");
+  setCell("cpu", cpu === null ? "—" : F.pct(cpu), cpu === null ? "" : "仅统计在线节点", cpu === null ? null : F.tone(cpu));
+  setCell("ram", ram === null ? "—" : F.pct(ram), "", ram === null ? null : F.tone(ram));
+  setCell("down", F.rate(down), "合计");
+  setCell("up", F.rate(upRate), "合计");
+
+  el.stUpdate.textContent = `最近更新 ${S.lastUpdate ? F.clock(S.lastUpdate) : "—"}`;
+  el.stCount.textContent = `${total} 台节点 · ${up} 台在线 · ${total - up} 台离线`;
+
+  const rates = effectiveRates();
+  const cur = S.config.costCurrency || "CNY";
+  let monthly = 0;
+  let residual = 0;
+  let skipped = 0;
+  for (const n of list) {
+    const m = M.monthlyCost(n, rates);
+    const r = M.residualValue(n, rates);
+    if (m === null) skipped++;
+    else monthly += m;
+    if (r !== null) residual += r;
+  }
+  const costs = [];
+  if (S.config.showCostMonthCard) costs.push(`月成本 ${M.money(monthly, cur, rates)}`);
+  if (S.config.showCostCard) costs.push(`剩余预付 ${M.money(residual, cur, rates)}`);
+  if (costs.length && skipped) costs.push(`${skipped} 台未计入`);
+  el.stCost.parentElement.hidden = !costs.length;
+  el.stCost.textContent = costs.join(" · ");
+  el.stCost.title = costs.length ? `汇率：${fxDescription()}` : "";
+
+  renderTicker(S.nodes);
+}
+
+function setCell(key, value, sub, tone = null) {
+  const ref = overviewRefs.get(key);
+  if (!ref) return;
+  ref.value.textContent = value;
+  ref.value.className = `cell-value${tone ? ` tone-${tone}` : ""}`;
+  ref.sub.textContent = sub || "";
+}
+
+function renderTicker(list) {
+  if (S.config.showTicker === false) return;
+  const offline = list.filter((n) => !n.online);
+  const expiring = list.filter((n) => Number.isFinite(n.expires_in) && n.expires_in >= 0 && n.expires_in <= 7);
+  const heavy = list.filter((n) => {
+    if (!n.online) return false;
+    const d = derived(n);
+    return d.traffic !== null && d.traffic >= 90;
+  });
+
+  const chunk = (label, items, format) => {
+    if (!items.length) return "";
+    const names = items.slice(0, 2).map(format).join(", ");
+    const more = items.length > 2 ? ` +${items.length - 2}` : "";
+    return `<b>${items.length} ${label}</b> ▸ ${names}${more}`;
+  };
+  const parts = [
+    chunk("台离线", offline, (n) => escape(n.name)),
+    chunk("台七天内到期", expiring, (n) => `${escape(n.name)} ${n.expires_in} 天`),
+    chunk("台流量用量达到 90%", heavy, (n) => `${escape(n.name)} ${Math.round(derived(n).traffic)}%`),
+  ].filter(Boolean);
+
+  const alarms = parts.length > 0;
+  el.ticker.classList.toggle("is-ok", !alarms);
+  el.tickerLamp.textContent = alarms ? "●" : "✓";
+  el.tickerLamp.className = alarms ? "crit" : "";
+
+  if (alarms) {
+    el.tickerText.innerHTML = parts.join(" &nbsp;▸&nbsp; ");
+    el.ticker.title = parts.map((p) => p.replace(/<[^>]+>/g, "")).join(" ▸ ");
+  } else {
+    const online = list.filter((n) => n.online).length;
+    el.tickerText.textContent = `节点运行正常 · ${online}/${list.length} 台在线${S.lastUpdate ? " · 最近检查 " + F.clock(S.lastUpdate) : ""}`;
+    el.ticker.title = "";
+  }
+
+  requestAnimationFrame(() => {
+    const track = el.tickerText.parentElement;
+    if (!track) return;
+    el.ticker.classList.toggle("is-overflow", el.tickerText.scrollWidth > track.clientWidth + 4);
+  });
+}
+
+function escape(text) {
+  return String(text).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+}
+
+/* ───────────────────────────────────────────────────────────── groups */
+
+function groupList(nodes) {
+  const out = [];
+  const seen = new Set();
+  for (const n of nodes) {
+    const key = n.group || "";
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ key, label: key || "未分组", count: nodes.filter((x) => (x.group || "") === key).length });
+  }
+  // 「未分组」永远排最后
+  return [out.filter((g) => g.key !== ""), out.filter((g) => g.key === "")].flat();
+}
+
+function renderGroups() {
+  const tabs = [{ key: null, label: "全部", count: S.nodes.length }, ...groupList(S.nodes)];
+  // 一个分组都没有时，整行收起：页面和没有分组功能时一样，不留一枚孤零零的「全部」。
+  const hasGroups = tabs.length > 1;
+  el.groups.hidden = !hasGroups;
+  const sig = tabs.map((t) => `${t.key}:${t.count}`).join("|");
+  if (!S.group || (S.group !== null && !tabs.some((t) => t.key === S.group))) S.group = null;
+  if (sig === S.groupsSig) return;
+  S.groupsSig = sig;
+  clear(el.groups);
+  if (!hasGroups) return;
+  for (const tab of tabs) {
+    const on = S.group === tab.key;
+    el.groups.append(h("button", {
+      class: "tab" + (on ? " is-on" : ""),
+      role: "tab",
+      type: "button",
+      "aria-selected": String(on),
+      onclick: () => {
+        S.group = tab.key;
+        S.groupsSig = "";
+        S.selected = null;
+        renderGroups();
+        renderChrome();
+        renderContent(true);
+        renderMenus();
+      },
+    }, tab.label, h("span", { class: "count" }, String(tab.count))));
+  }
+}
+
+/* ───────────────────────────────────────────────────────────── content */
+
+function visible() {
+  const query = S.query.trim().toLowerCase();
+  let list = S.nodes;
+  if (S.group !== null) list = list.filter((n) => (n.group || "") === S.group);
+  if (query) {
+    list = list.filter((n) =>
+      [n.name, n.group, n.os, n.country, n.cpu_name].filter(Boolean).some((v) => String(v).toLowerCase().includes(query)));
+  }
+  const dir = S.sort.dir;
+  return [...list].sort((a, b) => {
+    const va = sortValue(a, S.sort.key);
+    const vb = sortValue(b, S.sort.key);
+    if (va === vb) return (a.sort ?? a.id) - (b.sort ?? b.id);
+    if (typeof va === "string") return va.localeCompare(vb) * dir;
+    return (va - vb) * dir;
+  });
+}
+
+function renderContent(force = false) {
+  const list = visible();
+  const sig = [S.view, S.group, S.query, S.sort.key, S.sort.dir, list.map((n) => n.id).join(",")].join("~");
+  if (!force && sig === S.sig) {
+    for (const node of list) {
+      const card = S.cards.get(node.id);
+      if (card) updateCard(card, node, ctx());
+      const row = S.rows.get(node.id);
+      if (row) updateRow(row, node, ctx());
+    }
+  } else {
+    S.sig = sig;
+    rebuild(list);
+  }
+  queuePings(list);
+}
+
+function rebuild(list) {
+  S.cards.clear();
+  S.rows.clear();
+  S.selected = null;
+  el.content.className = "content";
+  clear(el.content);
+
+  if (!list.length) {
+    el.content.append(h("div", { class: "empty" },
+      h("b", {}, S.nodes.length ? "没有匹配的节点" : "暂无公开节点"),
+      S.nodes.length ? "没有节点匹配当前筛选，试试改搜索词或切回「全部」。" : "Komari 还没有公开节点。"));
+    return;
+  }
+
+  if (S.view === "table") {
+    el.content.classList.add("is-table");
+    const table = createTable(list, ctx(), S.sort, onSort);
+    S.rows = table.rows;
+    el.content.append(table.el);
+  } else {
+    const grid = h("div", { class: "grid" });
+    for (const node of list) {
+      const card = createCard(node, ctx());
+      S.cards.set(node.id, card);
+      grid.append(card);
+    }
+    el.content.append(grid);
+  }
+}
+
+function ctx() {
+  return { config: S.config, pings: S.pings };
+}
+
+function onSort(key) {
+  if (S.sort.key === key) S.sort.dir *= -1;
+  else S.sort.dir = ["name", "group", "status", "expires"].includes(key) ? 1 : -1;
+  S.sort.key = key;
+  renderContent(true);
+  renderMenus();
+}
+
+/* ───────────────────────────────────────────────────────────── pings */
+
+function queuePings(list) {
+  if (S.config.showNodePing === false) return;
+  const now = Date.now();
+  for (const node of list) {
+    if (!node.online) continue;
+    if (now - (S.pingAt.get(node.id) || 0) < 60_000) continue;
+    if (S.pingQueue.includes(node.id)) continue;
+    S.pingAt.set(node.id, now);
+    S.pingQueue.push(node.id);
+  }
+  drainPings();
+}
+
+async function drainPings() {
+  while (S.pingBusy < 3 && S.pingQueue.length) {
+    const id = S.pingQueue.shift();
+    S.pingBusy++;
+    api.cardPing(id)
+      .then((data) => {
+        if (!data) return;
+        S.pings.set(id, data);
+        S.pingAt.set(id, Date.now());
+        const node = S.nodes.find((n) => n.id === id);
+        if (!node) return;
+        const card = S.cards.get(id);
+        if (card) updateCard(card, node, ctx());
+        const row = S.rows.get(id);
+        if (row) updateRow(row, node, ctx());
+      })
+      .catch(() => {})
+      .finally(() => {
+        S.pingBusy--;
+        drainPings();
+      });
+  }
+}
+
+/* ───────────────────────────────────────────────────────────── menus */
+
+function renderMenus() {
+  clear(el.menubar);
+  const menus = [
+    {
+      label: "操作",
+      items: [
+        { label: "立即刷新", hint: "F5", run: () => tick() },
+        { sep: true },
+        { label: "关于 Komari 1999", run: showAbout },
+      ],
+    },
+    {
+      label: "视图",
+      items: [
+        { label: "卡片视图", hint: "1", tick: S.view === "grid", run: () => setView("grid") },
+        { label: "表格视图", hint: "2", tick: S.view === "table", run: () => setView("table") },
+        { sep: true },
+        { label: "按节点名排序", tick: S.sort.key === "name" && S.sort.dir > 0, run: () => { S.sort = { key: "name", dir: 1 }; renderContent(true); renderMenus(); } },
+        { label: "按 CPU 排序", tick: S.sort.key === "cpu", run: () => { S.sort = { key: "cpu", dir: -1 }; renderContent(true); renderMenus(); } },
+        { label: "按到期日排序", tick: S.sort.key === "expires", run: () => { S.sort = { key: "expires", dir: 1 }; renderContent(true); renderMenus(); } },
+        { sep: true },
+        { label: "扫描线效果", tick: S.crt, run: toggleCrt },
+        { label: "显示告警栏", tick: S.config.showTicker !== false, run: toggleTicker },
+      ],
+    },
+    {
+      label: "分组",
+      items: [
+        { label: "全部节点", tick: S.group === null, run: () => { S.group = null; S.groupsSig = ""; renderGroups(); renderChrome(); renderContent(true); } },
+        { sep: true },
+        ...groupList(S.nodes).map((g) => ({
+          label: g.label,
+          hint: String(g.count),
+          tick: S.group === g.key,
+          run: () => { S.group = g.key; S.groupsSig = ""; renderGroups(); renderChrome(); renderContent(true); },
+        })),
+      ],
+    },
+    {
+      label: "帮助",
+      items: [
+        { label: "键盘快捷键", run: showAbout },
+        { label: "1999 上游项目", run: () => window.open("https://github.com/akanotanin/monitor-theme-1999", "_blank", "noopener,noreferrer") },
+        { sep: true },
+        { label: "Komari 项目主页", run: () => window.open("https://github.com/komari-monitor/komari", "_blank", "noopener,noreferrer") },
+      ],
+    },
+  ];
+
+  let openPopup = null;
+  let openButton = null;
+
+  const closeMenu = () => {
+    openPopup?.setAttribute("hidden", "");
+    openButton?.setAttribute("aria-expanded", "false");
+    openPopup = null;
+    openButton = null;
+  };
+
+  for (const menu of menus) {
+    const button = h("button", {
+      class: "menu-item",
+      type: "button",
+      "aria-haspopup": "true",
+      "aria-expanded": "false",
+    }, menu.label);
+
+    const popup = h("div", { class: "menu-popup", hidden: true, role: "menu" });
+    for (const item of menu.items) {
+      if (item.sep) {
+        popup.append(h("div", { class: "menu-sep" }));
+        continue;
+      }
+      popup.append(h("button", {
+        class: "menu-row",
+        type: "button",
+        role: "menuitem",
+        onclick: () => {
+          closeMenu();
+          item.run?.();
+        },
+      }, h("span", { class: "tick" }, item.tick ? "✓" : ""), item.label,
+        item.hint ? h("span", { class: "hint" }, item.hint) : null));
+    }
+
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (openPopup === popup) return closeMenu();
+      closeMenu();
+      popup.style.left = `${button.offsetLeft}px`;
+      popup.removeAttribute("hidden");
+      button.setAttribute("aria-expanded", "true");
+      openPopup = popup;
+      openButton = button;
+      popup.querySelector(".menu-row")?.focus();
+    });
+
+    button.addEventListener("mouseenter", () => {
+      if (!openPopup || openPopup === popup) return;
+      closeMenu();
+      button.click();
+    });
+
+    el.menubar.append(button, popup);
+  }
+
+  document.addEventListener("click", closeMenu);
+  el.menubar.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeMenu();
+  });
+}
+
+/* ───────────────────────────────────────────────────────────── actions */
+
+function setView(view) {
+  if (S.view === view) return;
+  S.view = view;
+  store.set("1999:view", view);
+  for (const btn of document.querySelectorAll(".seg-btn")) {
+    btn.classList.toggle("is-on", btn.dataset.view === view);
+  }
+  S.sig = "";
+  renderContent(true);
+  renderMenus();
+}
+
+function toggleCrt() {
+  S.crt = !S.crt;
+  document.body.classList.toggle("crt", S.crt);
+  el.crt.setAttribute("aria-pressed", String(S.crt));
+  store.set("1999:crt", S.crt ? "1" : "0");
+  renderMenus();
+}
+
+function toggleTicker() {
+  S.config.showTicker = S.config.showTicker === false;
+  el.ticker.hidden = S.config.showTicker === false;
+  renderMenus();
+}
+
+function showAbout() {
+  const dlg = h("div", { class: "dlg", role: "dialog", "aria-modal": "true", "aria-label": "关于" },
+    h("div", { class: "dlg-title" },
+      h("span", { class: "titlebar-icon", "aria-hidden": "true" }, "◆"),
+      h("span", { class: "title-text" }, "关于 Komari 1999"),
+      h("span", { class: "dlg-btns" },
+        h("button", { class: "dlg-btn", "aria-label": "关闭", onclick: closeAbout }, "✕"))),
+    h("div", { class: "dlg-body" },
+      h("div", { class: "about" },
+        h("p", { class: "about-title" }, "Komari 1999 · 0.3.0"),
+        h("p", {}, "由 Monitor 1999 移植的 Komari 桌面主题，支持节点卡片、表格和告警栏。"),
+        h("p", {}, "作者 akanotanin · MIT"),),
+      h("div", { class: "section-title" }, "快捷键"),
+      h("dl", { class: "kv" },
+        h("dt", {}, "/"), h("dd", {}, "聚焦搜索"),
+        h("dt", {}, "1 / 2"), h("dd", {}, "卡片 / 表格视图"),
+        h("dt", {}, "J / K"), h("dd", {}, "在节点间移动"),
+        h("dt", {}, "Enter"), h("dd", {}, "打开选中节点"),
+        h("dt", {}, "Esc"), h("dd", {}, "关闭对话框 / 退出搜索"),
+        h("dt", {}, "F5"), h("dd", {}, "立即刷新"))),
+    h("div", { class: "dlg-foot" }, h("button", { class: "btn primary", onclick: closeAbout }, "确定")));
+
+  el.layer.replaceChildren(dlg);
+  el.layer.hidden = false;
+  document.documentElement.style.overflow = "hidden";
+
+  function closeAbout() {
+    el.layer.hidden = true;
+    el.layer.replaceChildren();
+    document.documentElement.style.overflow = "";
+    document.removeEventListener("keydown", onKey, true);
+  }
+  function onKey(event) {
+    if (event.key === "Escape") closeAbout();
+  }
+  document.addEventListener("keydown", onKey, true);
+  dlg.querySelector(".btn").focus();
+}
+
+/* ───────────────────────────────────────────────────────────── events */
+
+function bindChrome() {
+  for (const btn of document.querySelectorAll(".seg-btn")) {
+    btn.classList.toggle("is-on", btn.dataset.view === S.view);
+    btn.addEventListener("click", () => setView(btn.dataset.view));
+  }
+  el.crt.addEventListener("click", toggleCrt);
+
+  el.search.addEventListener("input", debounce(() => {
+    S.query = el.search.value;
+    renderContent(true);
+  }, 110));
+
+  el.content.addEventListener("click", (event) => {
+    const nodeEl = event.target.closest(".node, tr[data-id]");
+    if (!nodeEl) return;
+    openNode(nodeEl.dataset.id);
+  });
+
+  el.content.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    const nodeEl = event.target.closest(".node, tr[data-id]");
+    if (!nodeEl) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openNode(nodeEl.dataset.id);
+  });
+}
+
+function openNode(id) {
+  const node = S.nodes.find((n) => n.id === id);
+  if (!node) return;
+  S.dialog = openDialog(node, {
+    config: S.config,
+    rates: effectiveRates(),
+    fx: fxDescription(),
+    historyDays: S.me?.history_days ?? 7,
+  }, () => {
+    S.dialog = null;
+    if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+  });
+  history.replaceState(null, "", `#/node/${id}`);
+}
+
+function bindKeyboard() {
+  document.addEventListener("keydown", (event) => {
+    const typing = event.target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName);
+    if (typing) {
+      if (event.key === "Escape") event.target.blur();
+      return;
+    }
+    if (event.key === "/") {
+      event.preventDefault();
+      el.search.focus();
+    } else if (event.key === "1") {
+      setView("grid");
+    } else if (event.key === "2") {
+      setView("table");
+    } else if (event.key === "j" || event.key === "ArrowDown") {
+      moveSelection(1);
+    } else if (event.key === "k" || event.key === "ArrowUp") {
+      moveSelection(-1);
+    } else if (event.key === "Enter") {
+      if (S.selected !== null) {
+        const node = visible()[S.selected];
+        if (node) openNode(node.id);
+      }
+    } else if (event.key === "F5") {
+      event.preventDefault();
+      tick();
+    }
+  });
+}
+
+function moveSelection(step) {
+  const list = visible();
+  if (!list.length) return;
+  S.selected = Math.max(0, Math.min(list.length - 1, (S.selected ?? -1) + step));
+  const node = list[S.selected];
+  document.querySelectorAll(".node.is-sel, tr.is-sel").forEach((n) => n.classList.remove("is-sel"));
+  const target = S.cards.get(node.id) || S.rows.get(node.id)?.el;
+  if (target) {
+    target.classList.add("is-sel");
+    target.scrollIntoView({ block: "nearest" });
+    if (target.tagName === "ARTICLE") target.focus({ preventScroll: true });
+  }
+}
+
+boot();

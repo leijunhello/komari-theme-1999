@@ -1,0 +1,109 @@
+{
+  "name": "Komari 1999",
+  "short": "Komari1999",
+  "description": "基于 Monitor 1999 的 Komari 移植版，包含节点卡片、表格、历史曲线和流量周期显示。",
+  "version": "0.3.0",
+  "author": "akanotanin（原主题）；Komari 1999 移植版",
+  "preview": "preview.png",
+  "configuration": {
+    "type": "managed",
+    "name": "1999 主题设置",
+    "data": [
+      {
+        "key": "accentColor",
+        "name": "标题栏配色",
+        "type": "select",
+        "options": "navy,teal,red,green,plum",
+        "default": "navy"
+      },
+      {
+        "key": "defaultViewMode",
+        "name": "默认视图",
+        "type": "select",
+        "options": "grid,table",
+        "default": "grid"
+      },
+      {
+        "key": "crtEffect",
+        "name": "默认启用 CRT 扫描线",
+        "type": "switch",
+        "default": false
+      },
+      {
+        "key": "showTicker",
+        "name": "显示告警栏",
+        "type": "switch",
+        "default": true
+      },
+      {
+        "key": "showNodePing",
+        "name": "卡片显示探测结果",
+        "type": "switch",
+        "default": true
+      },
+      {
+        "key": "cardPingLines",
+        "name": "卡片探测线路（逗号分隔）",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "cardPingLayout",
+        "name": "探测线路排版",
+        "type": "select",
+        "options": "columns,rows",
+        "default": "columns"
+      },
+      {
+        "key": "showCostMonthCard",
+        "name": "显示月成本",
+        "type": "switch",
+        "default": false
+      },
+      {
+        "key": "showCostCard",
+        "name": "显示剩余价值",
+        "type": "switch",
+        "default": false
+      },
+      {
+        "key": "costCurrency",
+        "name": "结算币种",
+        "type": "select",
+        "options": "CNY,USD,EUR,GBP,JPY",
+        "default": "CNY"
+      },
+      {
+        "key": "costRates",
+        "name": "手动汇率",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "ratesAuto",
+        "name": "浏览器自动查询汇率",
+        "type": "switch",
+        "default": false
+      },
+      {
+        "key": "ratesUrl",
+        "name": "公开汇率接口 URL",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "dataUpdateInterval",
+        "name": "实时刷新间隔（秒）",
+        "type": "number",
+        "default": 3
+      },
+      {
+        "key": "trafficRules",
+        "name": "节点流量重置与校准（JSON）",
+        "type": "string",
+        "default": "{}",
+        "help": "按节点 UUID 或节点名配置每月重置日。公开主题配置仅填写可公开字段，完整示例见 README。"
+      }
+    ]
+  }
+}

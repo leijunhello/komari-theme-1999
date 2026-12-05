@@ -1,0 +1,9 @@
+dist/
+release/
+node_modules/
+*.log
+.env
+.env.*
+*.db
+*.sqlite
+*.zip
